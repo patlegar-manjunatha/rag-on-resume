@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+
 import faiss
 import numpy as np
 from pypdf import PdfReader
@@ -6,29 +8,63 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from groq import Groq
 
-# Loading environment variables
-load_dotenv()
-openai_api_key = os.getenv("OPENAI_API_KEY")
-groq_api_key = os.getenv("GROQ_API_KEY")
+BASE_DIR = Path(__file__).resolve().parent
+
+# Loading environment variables from a local .env file
+load_dotenv(BASE_DIR / ".env")
+
+
+def get_secret(name):
+    """Get a secret from environment variables or Streamlit secrets."""
+    value = os.getenv(name)
+    if value:
+        value = value.strip()
+        if value and not value.upper().startswith("YOUR_"):
+            return value
+
+    try:
+        import streamlit as st
+
+        value = st.secrets.get(name)
+        if value:
+            value = str(value).strip()
+            if value and not value.upper().startswith("YOUR_"):
+                os.environ[name] = value
+                return value
+    except Exception:
+        pass
+
+    return None
+
+
+openai_api_key = get_secret("OPENAI_API_KEY")
+groq_api_key = get_secret("GROQ_API_KEY")
 
 # OpenAI client for embeddings
-try:
-    embedding_client = OpenAI(api_key=openai_api_key)
-except Exception as e:
-    print("embedding client issue:", e)
-    embedding_client = None
+embedding_client = None
+if openai_api_key:
+    try:
+        embedding_client = OpenAI(api_key=openai_api_key)
+    except Exception as e:
+        print("embedding client issue:", e)
+else:
+    print("OPENAI_API_KEY is not configured")
 
 # Groq client for chatting
-try:
-    groq_client = Groq(api_key=groq_api_key)
-except Exception as e:
-    print("groq client issue:", e)
-    groq_client = None
+groq_client = None
+if groq_api_key:
+    try:
+        groq_client = Groq(api_key=groq_api_key)
+    except Exception as e:
+        print("groq client issue:", e)
+else:
+    print("GROQ_API_KEY is not configured")
 
 # Loading prompt
 try:
-    with open("prompts/system_prompt.txt", "r", encoding="utf-8") as p:
-        SYSTEM_PROMPT = p.read()
+    prompt_path = BASE_DIR / "prompts" / "system_prompt.txt"
+    with prompt_path.open("r", encoding="utf-8") as prompt_file:
+        SYSTEM_PROMPT = prompt_file.read()
 except Exception:
     SYSTEM_PROMPT = "You are a helpful resume chatbot."
 
@@ -47,61 +83,92 @@ def load_resume_pdf(pdf_path):
 
 
 def make_chunks(text):
-    headings = [
+    """Split resume text into heading-based chunks, with a fallback chunker."""
+    if not text or not text.strip():
+        return []
+
+    headings = {
         "THE JOURNEY & PROFESSIONAL PHILOSOPHY",
         "PROFESSIONAL STRENGTHS",
         "AREAS FOR GROWTH & CONTINUOUS LEARNING",
         "ACADEMIC INTERNSHIPS",
         "PROJECT PORTFOLIO",
+        "CURRENT FOCUS & ACTIVE BUILDS",
         "CURRENT FOCUS & ACTIV E BUILDS",
         "EDUCATION",
         "CERTIFICATIONS",
-    ]
+    }
 
     chunks = []
     chunk = ""
+
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
-        if line in headings:
+
+        normalized = " ".join(line.upper().split())
+        if normalized in headings:
             if chunk:
                 chunks.append(chunk.strip())
-            chunk = line
+            chunk = normalized
         else:
             chunk += "\n" + line
+
     if chunk:
         chunks.append(chunk.strip())
+
+    chunks = [item for item in chunks if item.strip()]
+
+    # Some PDFs do not preserve heading lines exactly. Fall back to bounded text chunks.
+    if len(chunks) <= 1:
+        clean_text = " ".join(text.split())
+        chunk_size = 1000
+        overlap = 150
+        chunks = []
+        start = 0
+        while start < len(clean_text):
+            end = min(start + chunk_size, len(clean_text))
+            chunks.append(clean_text[start:end].strip())
+            if end == len(clean_text):
+                break
+            start = end - overlap
+
     return chunks
 
 
 def make_embeddings(chunks):
-    all_embeddings = []
     if not chunks:
-        return all_embeddings
+        raise ValueError("No resume text chunks were created.")
     if embedding_client is None:
-        print("embedding client is not configured")
-        return all_embeddings
+        raise ValueError("OPENAI_API_KEY is not configured.")
 
+    all_embeddings = []
     for chunk in chunks:
-        try:
-            response = embedding_client.embeddings.create(
-                model="text-embedding-3-small",
-                input=chunk,
-            )
-            all_embeddings.append(response.data[0].embedding)
-        except Exception as e:
-            print("embedding failed:", e)
+        response = embedding_client.embeddings.create(
+            model="text-embedding-3-small",
+            input=chunk,
+        )
+        if not response.data or not response.data[0].embedding:
+            raise ValueError("OpenAI returned an empty embedding.")
+        all_embeddings.append(response.data[0].embedding)
+
     return all_embeddings
 
 
 def create_vector_store(embeddings):
     if not embeddings:
-        raise ValueError("No embeddings were created. Check that the resume PDF contains extractable text and OPENAI_API_KEY is valid.")
+        raise ValueError("No embeddings were created. Check the resume PDF and OPENAI_API_KEY.")
 
-    embedding_array = np.asarray(embeddings, dtype="float32")
-    if embedding_array.ndim != 2 or embedding_array.shape[0] == 0 or embedding_array.shape[1] == 0:
+    try:
+        embedding_array = np.asarray(embeddings, dtype="float32")
+    except (TypeError, ValueError) as e:
+        raise ValueError("Embeddings have inconsistent dimensions.") from e
+
+    if embedding_array.ndim != 2:
         raise ValueError("Embeddings have an invalid shape.")
+    if embedding_array.shape[0] == 0 or embedding_array.shape[1] == 0:
+        raise ValueError("Embeddings are empty.")
 
     dimension = embedding_array.shape[1]
     index = faiss.IndexFlatL2(dimension)
@@ -121,11 +188,14 @@ def retrieve_chunks(user_query, index, chunks, top_k=3):
             model="text-embedding-3-small",
             input=user_query,
         )
+        if not query_embedding.data or not query_embedding.data[0].embedding:
+            return []
+
         query_vector = np.asarray(
             [query_embedding.data[0].embedding], dtype="float32"
         )
 
-        k = min(top_k, index.ntotal)
+        k = min(top_k, index.ntotal, len(chunks))
         if k <= 0:
             return []
 
@@ -138,23 +208,28 @@ def retrieve_chunks(user_query, index, chunks, top_k=3):
 
 def generate_chat_response(user_input, chat_history, index, chunks):
     if index is None:
-        return "The resume search index is not ready. Check the resume PDF and API configuration."
+        return "The resume search index is not ready. Check that the resume PDF and API configuration are valid."
     if groq_client is None:
-        return "GROQ_API_KEY is not configured."
+        return "GROQ_API_KEY is not configured. Add it in Streamlit Secrets or to your local .env file."
+    if not user_input.strip():
+        return "Please enter a question."
 
     try:
         retrieved_chunks = retrieve_chunks(user_input, index, chunks)
-        context = "\n\n".join(retrieved_chunks)
-        if not context:
-            return "I could not find relevant resume information because the search index is unavailable."
+        if not retrieved_chunks:
+            return "I could not retrieve relevant resume information. Please verify the API keys and try again."
 
+        context = "\n\n".join(retrieved_chunks)
         messages = [{
             "role": "system",
             "content": f"{SYSTEM_PROMPT}\n\nResume Context:\n{context}",
         }]
 
         for msg in chat_history:
-            messages.append({"role": msg["role"], "content": msg["content"]})
+            role = msg.get("role")
+            content = msg.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
 
         messages.append({"role": "user", "content": user_input})
 
@@ -163,10 +238,14 @@ def generate_chat_response(user_input, chat_history, index, chunks):
             messages=messages,
             temperature=0.4,
         )
-        return response.choices[0].message.content
+        if not response.choices:
+            return "The model returned no response. Please try again."
+
+        answer = response.choices[0].message.content
+        return answer.strip() if answer else "The model returned an empty response. Please try again."
     except Exception as e:
         print("error generating chat response:", e)
-        return "An error happened while generating the answer."
+        return "An error happened while generating the answer. Please try again."
 
 
 # Initialize the RAG index at startup.
@@ -175,8 +254,10 @@ vector_index = None
 initialization_error = None
 
 try:
-    resume_text = load_resume_pdf("data/resume.pdf")
+    resume_path = BASE_DIR / "data" / "resume.pdf"
+    resume_text = load_resume_pdf(resume_path)
     resume_chunks = make_chunks(resume_text)
+
     if not resume_chunks:
         raise ValueError("No text could be extracted from data/resume.pdf.")
 
