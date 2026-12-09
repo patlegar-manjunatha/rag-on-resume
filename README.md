@@ -2,74 +2,60 @@
 
 Live App: [Open Streamlit App](https://rag-on-resume.streamlit.app/)
 
-A simple RAG-based chatbot that answers questions using resume data.
+A retrieval-augmented chatbot that answers questions using resume data.
 
 ## Features
 
-- Resume PDF text extraction
-- Heading-aware resume chunking with a text-chunk fallback
-- OpenAI embeddings generation
-- FAISS vector search
-- Groq LLM answer generation
-- Streamlit chat interface
-
-## Tech Stack
-
-- Python
-- Streamlit
-- FAISS
-- OpenAI Embeddings
-- Groq API
-- PyPDF
+- Extracts text from the resume PDF
+- Splits resume text into searchable chunks
+- Creates local embeddings with Hugging Face Sentence Transformers
+- Searches embeddings with FAISS
+- Generates answers with Groq
+- Provides a Streamlit chat interface
 
 ## Setup
 
-### Install dependencies
+### 1. Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### Configure API keys locally
+### 2. Configure Groq
 
-Copy `.env.example` to `.env`:
-
-```bash
-cp .env.example .env
-```
-
-Then add valid values:
+Create a Groq API key in the Groq console. Copy `.env.example` to `.env` and set your key:
 
 ```env
-OPENAI_API_KEY=your_openai_key
 GROQ_API_KEY=your_groq_key
 ```
 
-For Streamlit Community Cloud, add the same keys under **App settings > Secrets**:
+The Hugging Face model used for embeddings is public and runs locally, so you do not need an OpenAI key or a Hugging Face token. The model downloads the first time the app starts; the first startup can take longer and requires internet access.
+
+For Streamlit Community Cloud, add only the Groq key under **App settings > Secrets**:
 
 ```toml
-OPENAI_API_KEY = "your_openai_key"
 GROQ_API_KEY = "your_groq_key"
 ```
 
-### Run the app
+### 3. Run the app
 
 ```bash
 streamlit run streamlit_app.py
 ```
 
+Ensure `data/resume.pdf` exists in the repository and contains selectable/extractable text.
+
 ## How It Works
 
-1. The resume PDF is read and converted to text.
-2. Text is split into heading-based or fallback chunks.
-3. OpenAI creates embeddings for each chunk.
-4. Embeddings are stored in FAISS.
-5. Relevant chunks are retrieved for user queries.
-6. Groq generates a grounded answer using those chunks.
+1. The app extracts text from `data/resume.pdf`.
+2. The text is split into chunks.
+3. `sentence-transformers/all-MiniLM-L6-v2` creates normalized embeddings locally.
+4. FAISS retrieves relevant resume chunks for each question.
+5. Groq generates an answer using the retrieved context.
 
-## Sample Queries
+## Sample Questions
 
 - Tell me about your projects
-- What are your skills?
-- What certifications do you have?
-- What are you currently working on?
+- What are my skills?
+- What certifications do I have?
+- What am I currently working on?

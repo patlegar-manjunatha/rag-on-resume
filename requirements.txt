@@ -4,4 +4,4 @@ python-dotenv
 faiss-cpu
 numpy
 pypdf
-openai
+sentence-transformers

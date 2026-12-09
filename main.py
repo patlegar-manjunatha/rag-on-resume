@@ -3,14 +3,15 @@ from pathlib import Path
 
 import faiss
 import numpy as np
-from pypdf import PdfReader
 from dotenv import load_dotenv
-from openai import OpenAI
 from groq import Groq
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
 
 BASE_DIR = Path(__file__).resolve().parent
+EMBEDDING_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
-# Loading environment variables from a local .env file
+# Load local .env values; on Streamlit Community Cloud, use App Settings > Secrets.
 load_dotenv(BASE_DIR / ".env")
 
 
@@ -37,20 +38,7 @@ def get_secret(name):
     return None
 
 
-openai_api_key = get_secret("OPENAI_API_KEY")
 groq_api_key = get_secret("GROQ_API_KEY")
-
-# OpenAI client for embeddings
-embedding_client = None
-if openai_api_key:
-    try:
-        embedding_client = OpenAI(api_key=openai_api_key)
-    except Exception as e:
-        print("embedding client issue:", e)
-else:
-    print("OPENAI_API_KEY is not configured")
-
-# Groq client for chatting
 groq_client = None
 if groq_api_key:
     try:
@@ -60,19 +48,31 @@ if groq_api_key:
 else:
     print("GROQ_API_KEY is not configured")
 
-# Loading prompt
+# Load the candidate behavior prompt.
 try:
     prompt_path = BASE_DIR / "prompts" / "system_prompt.txt"
     with prompt_path.open("r", encoding="utf-8") as prompt_file:
         SYSTEM_PROMPT = prompt_file.read()
-except Exception:
-    SYSTEM_PROMPT = "You are a helpful resume chatbot."
+except Exception as e:
+    print("prompt loading issue:", e)
+    SYSTEM_PROMPT = "You are a helpful resume chatbot. Answer using only the supplied resume context."
+
+# Model gets downloaded from Hugging Face the first time the app starts.
+_embedding_model = None
+
+
+def get_embedding_model():
+    global _embedding_model
+    if _embedding_model is None:
+        _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME, device="cpu")
+    return _embedding_model
 
 
 def load_resume_pdf(pdf_path):
+    """Extract text from each page of the resume PDF."""
     text = ""
     try:
-        reader = PdfReader(pdf_path)
+        reader = PdfReader(str(pdf_path))
         for page in reader.pages:
             page_text = page.extract_text()
             if page_text:
@@ -83,7 +83,7 @@ def load_resume_pdf(pdf_path):
 
 
 def make_chunks(text):
-    """Split resume text into heading-based chunks, with a fallback chunker."""
+    """Split resume text by section headings, falling back to bounded chunks."""
     if not text or not text.strip():
         return []
 
@@ -101,7 +101,6 @@ def make_chunks(text):
 
     chunks = []
     chunk = ""
-
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -118,13 +117,12 @@ def make_chunks(text):
     if chunk:
         chunks.append(chunk.strip())
 
-    chunks = [item for item in chunks if item.strip()]
-
-    # Some PDFs do not preserve heading lines exactly. Fall back to bounded text chunks.
+    chunks = [item for item in chunks if item]
+    # PDFs can extract headings with different line breaks; don't leave an entire
+    # long resume as a single vector in that case.
     if len(chunks) <= 1:
         clean_text = " ".join(text.split())
-        chunk_size = 1000
-        overlap = 150
+        chunk_size, overlap = 1000, 150
         chunks = []
         start = 0
         while start < len(clean_text):
@@ -137,41 +135,33 @@ def make_chunks(text):
     return chunks
 
 
-def make_embeddings(chunks):
-    if not chunks:
+def make_embeddings(texts):
+    """Embed resume chunks locally; no OpenAI or Hugging Face API key is needed."""
+    if not texts:
         raise ValueError("No resume text chunks were created.")
-    if embedding_client is None:
-        raise ValueError("OPENAI_API_KEY is not configured.")
 
-    all_embeddings = []
-    for chunk in chunks:
-        response = embedding_client.embeddings.create(
-            model="text-embedding-3-small",
-            input=chunk,
-        )
-        if not response.data or not response.data[0].embedding:
-            raise ValueError("OpenAI returned an empty embedding.")
-        all_embeddings.append(response.data[0].embedding)
-
-    return all_embeddings
+    embeddings = get_embedding_model().encode(
+        texts,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+    embeddings = np.asarray(embeddings, dtype="float32")
+    if embeddings.ndim != 2 or embeddings.shape[0] != len(texts) or embeddings.shape[1] == 0:
+        raise ValueError("The embedding model returned an invalid embedding array.")
+    return embeddings
 
 
 def create_vector_store(embeddings):
-    if not embeddings:
-        raise ValueError("No embeddings were created. Check the resume PDF and OPENAI_API_KEY.")
+    if embeddings is None:
+        raise ValueError("No embeddings were created. Check the resume PDF.")
 
-    try:
-        embedding_array = np.asarray(embeddings, dtype="float32")
-    except (TypeError, ValueError) as e:
-        raise ValueError("Embeddings have inconsistent dimensions.") from e
+    embedding_array = np.asarray(embeddings, dtype="float32")
+    if embedding_array.ndim != 2 or embedding_array.shape[0] == 0 or embedding_array.shape[1] == 0:
+        raise ValueError("Embeddings are empty or have an invalid shape.")
 
-    if embedding_array.ndim != 2:
-        raise ValueError("Embeddings have an invalid shape.")
-    if embedding_array.shape[0] == 0 or embedding_array.shape[1] == 0:
-        raise ValueError("Embeddings are empty.")
-
-    dimension = embedding_array.shape[1]
-    index = faiss.IndexFlatL2(dimension)
+    # Embeddings are normalized, so L2 distance gives the same ranking as cosine similarity.
+    index = faiss.IndexFlatL2(embedding_array.shape[1])
     index.add(embedding_array)
     return index
 
@@ -179,26 +169,12 @@ def create_vector_store(embeddings):
 def retrieve_chunks(user_query, index, chunks, top_k=3):
     if index is None or not chunks:
         return []
-    if embedding_client is None:
-        print("retrieval issue: embedding client is not configured")
-        return []
 
     try:
-        query_embedding = embedding_client.embeddings.create(
-            model="text-embedding-3-small",
-            input=user_query,
-        )
-        if not query_embedding.data or not query_embedding.data[0].embedding:
-            return []
-
-        query_vector = np.asarray(
-            [query_embedding.data[0].embedding], dtype="float32"
-        )
-
+        query_vector = make_embeddings([user_query])
         k = min(top_k, index.ntotal, len(chunks))
         if k <= 0:
             return []
-
         _, indices = index.search(query_vector, k)
         return [chunks[idx] for idx in indices[0] if 0 <= idx < len(chunks)]
     except Exception as e:
@@ -208,31 +184,28 @@ def retrieve_chunks(user_query, index, chunks, top_k=3):
 
 def generate_chat_response(user_input, chat_history, index, chunks):
     if index is None:
-        return "The resume search index is not ready. Check that the resume PDF and API configuration are valid."
+        return "The resume search index is not ready. Check the resume PDF and application logs."
     if groq_client is None:
-        return "GROQ_API_KEY is not configured. Add it in Streamlit Secrets or to your local .env file."
-    if not user_input.strip():
+        return "GROQ_API_KEY is not configured. Add it in Streamlit Secrets or your local .env file."
+    if not user_input or not user_input.strip():
         return "Please enter a question."
 
+    retrieved_chunks = retrieve_chunks(user_input, index, chunks)
+    if not retrieved_chunks:
+        return "I could not retrieve relevant resume information. Please try again."
+
+    messages = [{
+        "role": "system",
+        "content": f"{SYSTEM_PROMPT}\n\nResume Context:\n" + "\n\n".join(retrieved_chunks),
+    }]
+    for msg in chat_history:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_input})
+
     try:
-        retrieved_chunks = retrieve_chunks(user_input, index, chunks)
-        if not retrieved_chunks:
-            return "I could not retrieve relevant resume information. Please verify the API keys and try again."
-
-        context = "\n\n".join(retrieved_chunks)
-        messages = [{
-            "role": "system",
-            "content": f"{SYSTEM_PROMPT}\n\nResume Context:\n{context}",
-        }]
-
-        for msg in chat_history:
-            role = msg.get("role")
-            content = msg.get("content")
-            if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content})
-
-        messages.append({"role": "user", "content": user_input})
-
         response = groq_client.chat.completions.create(
             model="llama-3.3-70b-versatile",
             messages=messages,
@@ -240,7 +213,6 @@ def generate_chat_response(user_input, chat_history, index, chunks):
         )
         if not response.choices:
             return "The model returned no response. Please try again."
-
         answer = response.choices[0].message.content
         return answer.strip() if answer else "The model returned an empty response. Please try again."
     except Exception as e:
@@ -248,21 +220,17 @@ def generate_chat_response(user_input, chat_history, index, chunks):
         return "An error happened while generating the answer. Please try again."
 
 
-# Initialize the RAG index at startup.
+# Build the index once when this module is loaded by Streamlit.
 resume_chunks = []
 vector_index = None
 initialization_error = None
-
 try:
     resume_path = BASE_DIR / "data" / "resume.pdf"
     resume_text = load_resume_pdf(resume_path)
     resume_chunks = make_chunks(resume_text)
-
     if not resume_chunks:
         raise ValueError("No text could be extracted from data/resume.pdf.")
-
-    chunk_embeddings = make_embeddings(resume_chunks)
-    vector_index = create_vector_store(chunk_embeddings)
+    vector_index = create_vector_store(make_embeddings(resume_chunks))
 except Exception as e:
     initialization_error = str(e)
     print("initialization error:", initialization_error)
