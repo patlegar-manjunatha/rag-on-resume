@@ -8,7 +8,7 @@ A simple RAG-based chatbot that answers questions using resume data.
 
 - Resume PDF text extraction
 - Chunking structured resume sections
-- OpenAI embeddings generation
+- Hugging Face embeddings generation
 - FAISS vector search
 - LLM-based answer generation
 - Streamlit chat interface
@@ -20,7 +20,7 @@ A simple RAG-based chatbot that answers questions using resume data.
 - Python
 - Streamlit
 - FAISS
-- OpenAI Embeddings
+- Hugging Face Inference Providers embeddings
 - Groq API
 - PyPDF
 
@@ -66,15 +66,30 @@ pip install -r requirements.txt
 Create a `.env` file:
 
 ```env
-OPENAI_API_KEY=your_key
+HF_TOKEN=your_hugging_face_token
 GROQ_API_KEY=your_key
 ```
+
+Create a Hugging Face fine-grained token with **Make calls to Inference Providers** permission at https://huggingface.co/settings/tokens and a Groq key at https://console.groq.com/keys. The HF account must have available inference credits or an eligible billing plan.
+
+Embeddings use `Qwen/Qwen3-Embedding-8B` through Hugging Face. Chat uses `openai/gpt-oss-20b` through Groq only (no OpenAI account or credits required).
 
 ### Run the app
 
 ```bash
 streamlit run streamlit_app.py
 ```
+
+### Deploy on Streamlit Community Cloud
+
+Push the repository contents to GitHub. At https://share.streamlit.io/ select the repository, branch `main` and entrypoint `streamlit_app.py`. For a new deployment, use Python 3.12 if available. In Advanced settings > Secrets (or Settings > Secrets on an existing app), enter:
+
+```toml
+HF_TOKEN = "your_hugging_face_token"
+GROQ_API_KEY = "your_groq_api_key"
+```
+
+Save and deploy (or reboot the existing app after pushing the changes). Never commit actual API keys, `.env` or `.streamlit/secrets.toml` to GitHub. Both providers have usage limits; hosted inference is not unlimited. The resume chunks and user queries are sent to Hugging Face, and retrieved context and conversation messages to Groq.
 
 ---
 

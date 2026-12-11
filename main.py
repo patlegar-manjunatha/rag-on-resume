@@ -3,33 +3,62 @@ import faiss
 import numpy as np
 from pypdf import PdfReader
 from dotenv import load_dotenv
-from openai import OpenAI
+import requests
+from pathlib import Path
 from groq import Groq
 
-# loading env things
-load_dotenv()
-openai_api_key = os.getenv("OPENAI_API_KEY")
-groq_api_key = os.getenv("GROQ_API_KEY")
+# loading env things (local .env or Streamlit root-level secrets)
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+HF_EMBEDDING_URL = "https://router.huggingface.co/v1/embeddings"
+HF_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
+GROQ_CHAT_MODEL = "openai/gpt-oss-20b"  # Hosted and billed by Groq, not OpenAI.
 
 
-# openai client for embeddings
-try:
-    embedding_client = OpenAI(api_key=openai_api_key)
-except Exception as e:
-    print("embedding client issue : ", e)
-    exit()
+def get_api_key(name):
+    key = os.getenv(name, "").strip()
+    if not key:
+        raise RuntimeError(f"Missing {name}. Add it to Streamlit Secrets or your local .env.")
+    return key
 
-# groq client for chatting
-try:
-    groq_client = Groq(api_key=groq_api_key)
-except Exception as e:
-    print("groq client issue : ", e)
-    exit()
+
+def get_embeddings(texts):
+    """Request vectors from Hugging Face, using the HF token only."""
+    token = get_api_key("HF_TOKEN")
+    try:
+        response = requests.post(
+            HF_EMBEDDING_URL,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"model": HF_EMBEDDING_MODEL, "input": texts},
+            timeout=90,
+        )
+    except requests.RequestException:
+        raise RuntimeError("Hugging Face request failed. Check network connectivity and retry.") from None
+    if not response.ok:
+        status = response.status_code
+        raise RuntimeError(
+            f"Hugging Face API error ({status}). Check HF_TOKEN permissions, "
+            "inference credits, rate limits, and model availability."
+        )
+    try:
+        rows = sorted(response.json()["data"], key=lambda row: row["index"])
+        if [row["index"] for row in rows] != list(range(len(texts))):
+            raise ValueError("Missing or duplicate embeddings")
+        vectors = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
+        if vectors.ndim != 2 or not vectors.shape[1] or not np.isfinite(vectors).all():
+            raise ValueError("Invalid embedding vectors")
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        if np.any(norms == 0):
+            raise ValueError("Zero embedding vector")
+        # Normalized L2 ranking is equivalent to cosine similarity.
+        return np.ascontiguousarray(vectors / norms, dtype=np.float32)
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("Hugging Face returned invalid embeddings. Please retry.") from None
 
 
 # loading prompt
 try:
-    with open("prompts/system_prompt.txt", "r", encoding="utf-8") as p:
+    with open(BASE_DIR / "prompts/system_prompt.txt", "r", encoding="utf-8") as p:
         SYSTEM_PROMPT = p.read()
 except Exception as e:
     print("prompt loading issue : ", e)
@@ -82,22 +111,11 @@ def make_chunks(text):
         chunks.append(chunk.strip())
     return chunks
 
-# Making embeddings
+# Making embeddings (one batched Hugging Face request)
 def make_embeddings(chunks):
-    all_embeddings = []
-    
-    for chunk in chunks:
-        try:
-            response = embedding_client.embeddings.create(
-                model="text-embedding-3-small",
-                input=chunk
-            )
-            embedding = response.data[0].embedding
-            all_embeddings.append(embedding)
-            
-        except Exception as e:
-            print("embedding failed : ", e)
-    return all_embeddings
+    if not chunks:
+        raise RuntimeError("No resume text was found in data/resume.pdf.")
+    return get_embeddings(chunks)
 
 
 # storing to faiss
@@ -112,25 +130,11 @@ def create_vector_store(embeddings):
 
 # retrieving similar chunks
 def retrieve_chunks(user_query, index, chunks, top_k=3):
-    try:
-        query_embedding = embedding_client.embeddings.create(
-            model="text-embedding-3-small",
-            input=user_query
-        )
-
-        query_vector = np.array(
-            [query_embedding.data[0].embedding]
-        ).astype("float32")
-
-        distances, indices = index.search(query_vector,top_k)
-        retrieved_chunks = []
-        for idx in indices[0]:
-            retrieved_chunks.append(chunks[idx])
-        return retrieved_chunks
-
-    except Exception as e:
-        print("retrieval issue : ", e)
-        return []
+    query_vector = get_embeddings([user_query])
+    if query_vector.shape[1] != index.d:
+        raise RuntimeError("Embedding dimensions changed. Reboot the app to rebuild the index.")
+    distances, indices = index.search(query_vector, min(top_k, len(chunks)))
+    return [chunks[idx] for idx in indices[0] if 0 <= idx < len(chunks)]
 
 # rag response functio
 def generate_chat_response(user_input, chat_history, index, chunks):
@@ -163,8 +167,10 @@ Resume Context:
         })
 
         # groq response
+        groq_client = Groq(api_key=get_api_key("GROQ_API_KEY"), timeout=60.0)
         response = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=GROQ_CHAT_MODEL,
+            reasoning_effort="low",
             messages=messages,
             temperature=0.4
         )
@@ -173,12 +179,21 @@ Resume Context:
         return final_answer
 
     except Exception as e:
-        print("error generating chat response : ", e)
-        return "some error happened while generating answer"
+        if isinstance(e, RuntimeError):
+            raise
+        status = getattr(e, "status_code", None)
+        detail = f" ({status})" if status else ""
+        raise RuntimeError(
+            f"Groq request failed{detail}. Check GROQ_API_KEY, model access, and usage limits."
+        ) from None
 
 
-# loading everything 
-resume_text = load_resume_pdf("data/resume.pdf")
-resume_chunks = make_chunks(resume_text)
-chunk_embeddings = make_embeddings(resume_chunks)
-vector_index = create_vector_store(chunk_embeddings)
+# loading everything (cached by Streamlit, not executed on import)
+def build_resume_index():
+    get_api_key("HF_TOKEN")
+    get_api_key("GROQ_API_KEY")
+    resume_text = load_resume_pdf(BASE_DIR / "data/resume.pdf")
+    resume_chunks = make_chunks(resume_text)
+    chunk_embeddings = make_embeddings(resume_chunks)
+    vector_index = create_vector_store(chunk_embeddings)
+    return vector_index, resume_chunks
