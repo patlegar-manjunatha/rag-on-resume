@@ -9,11 +9,11 @@ st.set_page_config(
 )
 
 st.title("Resume RAG Chatbot")
-st.caption("simple rag chatbot using groq + hugging face embeddings")
+st.caption("simple rag chatbot using groq + local embeddings (FastEmbed)")
 
 # Streamlit Cloud secrets take precedence over a local .env file.
 try:
-    for key in ("HF_TOKEN", "GROQ_API_KEY"):
+    for key in ("GROQ_API_KEY",):
         if key in st.secrets:
             os.environ[key] = str(st.secrets[key])
 except FileNotFoundError:

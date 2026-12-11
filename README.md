@@ -8,7 +8,7 @@ A simple RAG-based chatbot that answers questions using resume data.
 
 - Resume PDF text extraction
 - Chunking structured resume sections
-- Hugging Face embeddings generation
+- Local CPU embeddings generation
 - FAISS vector search
 - LLM-based answer generation
 - Streamlit chat interface
@@ -20,7 +20,7 @@ A simple RAG-based chatbot that answers questions using resume data.
 - Python
 - Streamlit
 - FAISS
-- Hugging Face Inference Providers embeddings
+- Local MiniLM embeddings via FastEmbed (CPU)
 - Groq API
 - PyPDF
 
@@ -66,13 +66,12 @@ pip install -r requirements.txt
 Create a `.env` file:
 
 ```env
-HF_TOKEN=your_hugging_face_token
 GROQ_API_KEY=your_key
 ```
 
-Create a Hugging Face fine-grained token with **Make calls to Inference Providers** permission at https://huggingface.co/settings/tokens and a Groq key at https://console.groq.com/keys. The HF account must have available inference credits or an eligible billing plan.
+Create a Groq key at https://console.groq.com/keys. No Hugging Face token or hosted inference credits are required. The first run downloads the public embedding model and needs internet access.
 
-Embeddings use `Qwen/Qwen3-Embedding-8B` through Hugging Face. Chat uses `openai/gpt-oss-20b` through Groq only (no OpenAI account or credits required).
+Embeddings use `sentence-transformers/all-MiniLM-L6-v2` locally via FastEmbed. Chat uses `openai/gpt-oss-20b` through Groq only (no OpenAI account or credits required).
 
 ### Run the app
 
@@ -85,11 +84,10 @@ streamlit run streamlit_app.py
 Push the repository contents to GitHub. At https://share.streamlit.io/ select the repository, branch `main` and entrypoint `streamlit_app.py`. For a new deployment, use Python 3.12 if available. In Advanced settings > Secrets (or Settings > Secrets on an existing app), enter:
 
 ```toml
-HF_TOKEN = "your_hugging_face_token"
 GROQ_API_KEY = "your_groq_api_key"
 ```
 
-Save and deploy (or reboot the existing app after pushing the changes). Never commit actual API keys, `.env` or `.streamlit/secrets.toml` to GitHub. Both providers have usage limits; hosted inference is not unlimited. The resume chunks and user queries are sent to Hugging Face, and retrieved context and conversation messages to Groq.
+Save and deploy (or reboot the existing app after pushing the changes). Never commit actual API keys, `.env` or `.streamlit/secrets.toml` to GitHub. Groq has usage limits. Embeddings run on the application CPU without paid inference; retrieved context and conversation messages are sent to Groq. Streamlit Cloud resource limits still apply.
 
 ---
 

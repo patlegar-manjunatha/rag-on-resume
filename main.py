@@ -3,15 +3,15 @@ import faiss
 import numpy as np
 from pypdf import PdfReader
 from dotenv import load_dotenv
-import requests
+from functools import lru_cache
+from fastembed import TextEmbedding
 from pathlib import Path
 from groq import Groq
 
 # loading env things (local .env or Streamlit root-level secrets)
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
-HF_EMBEDDING_URL = "https://router.huggingface.co/v1/embeddings"
-HF_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-8B"
+LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 GROQ_CHAT_MODEL = "openai/gpt-oss-20b"  # Hosted and billed by Groq, not OpenAI.
 
 
@@ -22,38 +22,23 @@ def get_api_key(name):
     return key
 
 
+@lru_cache(maxsize=1)
+def get_embedding_model():
+    return TextEmbedding(model_name=LOCAL_EMBEDDING_MODEL, threads=2)
+
+
 def get_embeddings(texts):
-    """Request vectors from Hugging Face, using the HF token only."""
-    token = get_api_key("HF_TOKEN")
+    """Generate embeddings locally on CPU, without an inference API."""
     try:
-        response = requests.post(
-            HF_EMBEDDING_URL,
-            headers={"Authorization": f"Bearer {token}"},
-            json={"model": HF_EMBEDDING_MODEL, "input": texts},
-            timeout=90,
-        )
-    except requests.RequestException:
-        raise RuntimeError("Hugging Face request failed. Check network connectivity and retry.") from None
-    if not response.ok:
-        status = response.status_code
-        raise RuntimeError(
-            f"Hugging Face API error ({status}). Check HF_TOKEN permissions, "
-            "inference credits, rate limits, and model availability."
-        )
-    try:
-        rows = sorted(response.json()["data"], key=lambda row: row["index"])
-        if [row["index"] for row in rows] != list(range(len(texts))):
-            raise ValueError("Missing or duplicate embeddings")
-        vectors = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
-        if vectors.ndim != 2 or not vectors.shape[1] or not np.isfinite(vectors).all():
-            raise ValueError("Invalid embedding vectors")
+        vectors = np.asarray(list(get_embedding_model().embed(texts, batch_size=8)), dtype=np.float32)
+        if vectors.ndim != 2 or vectors.shape[0] != len(texts) or not np.isfinite(vectors).all():
+            raise ValueError("Invalid vectors")
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         if np.any(norms == 0):
             raise ValueError("Zero embedding vector")
-        # Normalized L2 ranking is equivalent to cosine similarity.
         return np.ascontiguousarray(vectors / norms, dtype=np.float32)
-    except (KeyError, TypeError, ValueError):
-        raise RuntimeError("Hugging Face returned invalid embeddings. Please retry.") from None
+    except Exception as e:
+        raise RuntimeError("Local embedding model could not load or run. Check the first-time model download, installed dependencies and available memory.") from e
 
 
 # loading prompt
@@ -111,7 +96,7 @@ def make_chunks(text):
         chunks.append(chunk.strip())
     return chunks
 
-# Making embeddings (one batched Hugging Face request)
+# Making embeddings (one local embedding batch)
 def make_embeddings(chunks):
     if not chunks:
         raise RuntimeError("No resume text was found in data/resume.pdf.")
@@ -190,7 +175,6 @@ Resume Context:
 
 # loading everything (cached by Streamlit, not executed on import)
 def build_resume_index():
-    get_api_key("HF_TOKEN")
     get_api_key("GROQ_API_KEY")
     resume_text = load_resume_pdf(BASE_DIR / "data/resume.pdf")
     resume_chunks = make_chunks(resume_text)

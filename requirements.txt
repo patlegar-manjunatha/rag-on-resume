@@ -7,3 +7,4 @@ faiss-cpu
 numpy
 pypdf
 langchain
+fastembed>=0.7.0
